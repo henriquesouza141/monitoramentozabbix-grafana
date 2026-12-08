@@ -1,0 +1,140 @@
+# Docker Compose v2, containers Linux.
+# Volume mysql existente: faca backup e planeje a migracao 8.0 -> 8.4 antes de subir.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mysql:
+    image: mysql:8.4.13.1
+    container_name: zabbix-mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_bin
+      # Instancia unica sem replicacao/PITR. Permite importar as funcoes do
+      # Zabbix sem conceder SUPER ao usuario. Requer backups completos.
+      - --skip-log-bin
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Defina MYSQL_ROOT_PASSWORD no .env}
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Defina MYSQL_PASSWORD no .env}
+      TZ: ${TZ:-America/Araguaina}
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$${MYSQL_PASSWORD}" mysql --protocol=TCP -h 127.0.0.1 -u "$${MYSQL_USER}" -D "$${MYSQL_DATABASE}" -Nse "SELECT 1" >/dev/null'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks:
+      - zabbix-network
+    restart: unless-stopped
+    logging: *default-logging
+
+  zabbix-server:
+    image: zabbix/zabbix-server-mysql:alpine-8.0.0
+    container_name: zabbix-server
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      DB_SERVER_HOST: mysql
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Defina MYSQL_PASSWORD no .env}
+      TZ: ${TZ:-America/Araguaina}
+    ports:
+      - "${ZABBIX_SERVER_BIND_IP:-0.0.0.0}:${ZABBIX_SERVER_PORT:-10051}:10051"
+
+    extra_hosts:
+     - "host.docker.internal:host-gateway"
+    networks:
+      - zabbix-network
+    restart: unless-stopped
+    logging: *default-logging
+
+  zabbix-agent:
+    image: zabbix/zabbix-agent:alpine-8.0.0
+    container_name: zabbix-agent
+    depends_on:
+      zabbix-server:
+        condition: service_started
+    environment:
+      # Deve coincidir com o nome tecnico do host cadastrado no Zabbix.
+      ZBX_HOSTNAME: ${ZBX_HOSTNAME:-Zabbix server}
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_SERVER_ACTIVE: zabbix-server:10051
+      TZ: ${TZ:-America/Araguaina}
+    # Interface passiva no Zabbix: DNS zabbix-agent, porta 10050.
+    # Este agente monitora o container; para Windows, instale o agente no host.
+    networks:
+      - zabbix-network
+    restart: unless-stopped
+    logging: *default-logging
+
+  zabbix-nginx:
+    image: zabbix/zabbix-web-nginx-mysql:alpine-8.0.0
+    container_name: zabbix-nginx
+    depends_on:
+      mysql:
+        condition: service_healthy
+      zabbix-server:
+        condition: service_started
+    environment:
+      DB_SERVER_HOST: mysql
+      MYSQL_DATABASE: zabbix
+      MYSQL_USER: zabbix
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Defina MYSQL_PASSWORD no .env}
+      ZBX_SERVER_HOST: zabbix-server
+      PHP_TZ: ${TZ:-America/Araguaina}
+      TZ: ${TZ:-America/Araguaina}
+    ports:
+      - "${WEB_BIND_IP:-127.0.0.1}:${ZABBIX_WEB_PORT:-80}:8080"
+    # HTTPS: configure proxy reverso ou certificados em /etc/ssl/nginx
+    # e publique 443:8443. Publicar uma porta nao habilita TLS.
+    networks:
+      - zabbix-network
+    restart: unless-stopped
+    logging: *default-logging
+
+  zabbix-grafana:
+    image: grafana/grafana:13.3.2
+    container_name: zabbix-grafana
+    depends_on:
+      zabbix-nginx:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Defina GRAFANA_ADMIN_PASSWORD no .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      # O plugin precisa existir antes do provisioning.
+      GF_PLUGINS_PREINSTALL_SYNC: alexanderzobnin-zabbix-app@6.12.0
+      ZABBIX_API_TOKEN: ${ZABBIX_API_TOKEN:-}
+      TZ: ${TZ:-America/Araguaina}
+    ports:
+      - "${WEB_BIND_IP:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    networks:
+      - zabbix-network
+    restart: unless-stopped
+    logging: *default-logging
+
+networks:
+  zabbix-network:
+    driver: bridge
+
+volumes:
+  # Nomes mantidos para reutilizar os volumes da configuracao anterior.
+  mysql_data:
+    name: mysql
+  grafana_data:
+    name: grafana
